@@ -393,6 +393,7 @@ async function bootstrapHosted(){
       state.excelObjects=matrixObjects(sheetByName(excelData.sheets,"Apps")||sheetByName(excelData.sheets,"Config")||[]);
     }else{state.savedExcelMeta={saved:false,filename:"",saved_at:""};state.excelObjects=[];}
     renderPrtOptions();rebuildConfig(state.savedExcelMeta.saved?`${state.savedExcelMeta.filename} · auto-loaded from server`:"Server-saved manual configuration");
+    await restoreSavedSummary();
   }catch(err){$("manualMessage").innerHTML=`<div class="notice err">${esc(err.message)}</div>`;}
 }
 function renderPrtOptions(){$("prtOptions").innerHTML=[...state.backendPrts].sort().map(x=>`<option value="${esc(x)}"></option>`).join("");}
@@ -592,6 +593,34 @@ async function processApp(app,target,progress){
 }
 async function pool(items,limit,worker){let next=0;const runners=Array.from({length:Math.min(limit,items.length)},async()=>{while(next<items.length){const i=next++;await worker(items[i],i);}});await Promise.all(runners);}
 
+/* ---------- persistent shared summary ---------- */
+async function persistSummary(){
+  if(!state.lastRun)return;
+  const payload={rows:state.rows,statuses:state.statuses,lastRun:state.lastRun,ui:{range:state.range,groupBy:state.groupBy,filters:state.filters,runAppId:state.runAppId,pids:[...state.pids],prts:[...state.prts],sort:state.sort}};
+  try{const res=await fetch("/api/summary/latest",{method:"POST",headers:{"Content-Type":"application/json","X-CSRF-Token":state.csrf},body:JSON.stringify(payload)});if(!res.ok){const data=await res.json().catch(()=>({}));throw new Error(data.error||"Save failed");}return true;}
+  catch(err){console.warn("Could not persist dashboard summary",err);$("status").textContent+=" · Warning: latest summary could not be saved to server";return false;}
+}
+async function restoreSavedSummary(){
+  try{
+    const res=await fetch("/api/summary/latest");if(!res.ok)return;
+    const data=await res.json(),saved=data.summary;if(!saved||!Array.isArray(saved.rows)||!saved.lastRun)return;
+    state.rows=saved.rows;state.statuses=Array.isArray(saved.statuses)?saved.statuses:[];state.lastRun=saved.lastRun;
+    const ui=saved.ui||{};
+    if(["today","yesterday","daybefore","last7","custom"].includes(ui.range)){
+      state.range=ui.range;document.querySelectorAll("#dateSeg button").forEach(b=>b.classList.toggle("on",b.dataset.r===state.range));$("customDates").classList.toggle("show",state.range==="custom");
+      if(state.range==="custom"&&state.lastRun.range){$("dFrom").value=state.lastRun.range[0]||"";$("dTo").value=state.lastRun.range[1]||"";}
+    }
+    if(["pid","prt","acct","app","app_id","pid_app","site","campaign","date"].includes(ui.groupBy)){state.groupBy=ui.groupBy;document.querySelectorAll("#groupSeg button").forEach(b=>b.classList.toggle("on",b.dataset.g===state.groupBy));}
+    if(ui.filters&&typeof ui.filters==="object")state.filters={...state.filters,...ui.filters};
+    if(ui.sort&&typeof ui.sort==="object")state.sort=ui.sort;
+    if(Array.isArray(ui.pids))state.pids=new Set(ui.pids);if(Array.isArray(ui.prts))state.prts=new Set(ui.prts);
+    if(typeof ui.runAppId==="string"){state.runAppId=ui.runAppId;$("runApp").value=ui.runAppId;}
+    renderFilterChips();render();renderStatuses();
+    const savedAt=saved.saved_at?new Date(saved.saved_at).toLocaleString():"previous run";
+    $("status").textContent=`Restored saved summary · ${savedAt} · ${state.rows.length.toLocaleString()} buckets. Click Run Summary to refresh.`;
+  }catch(err){console.warn("Could not restore saved dashboard summary",err);}
+}
+
 /* ---------- run ---------- */
 $("runBtn").onclick=runAll;
 async function runAll(){
@@ -607,7 +636,7 @@ async function runAll(){
   state.lastRun.appId=state.runAppId;
   let done=0;const total=fetchApps.length*3;const target=new Map();
   const progress=(app,label)=>{done++;st.innerHTML=`<span class="spinner"></span>${esc(app.appName)} · ${esc(label)} · ${Math.min(done,total)}/${total}`;};
-  try{await pool(fetchApps,3,app=>processApp(app,target,progress));state.rows=[...target.values()];render();renderStatuses();const bad=hardIssues();const scopeLabel=state.runAppId?`${selectedScopes[0]?.appName||state.runAppId} only`:"all configured apps";st.textContent=`Done · ${scopeLabel} · ${selectedScopes.length} separate PID row(s) · ${fetchApps.length} unique app pull(s) · ${state.rows.length.toLocaleString()} buckets · per-app timezone reporting${bad.length?` · ${bad.length} completeness issue(s)`:""}`;}
+  try{await pool(fetchApps,3,app=>processApp(app,target,progress));state.rows=[...target.values()];render();renderStatuses();const bad=hardIssues();const scopeLabel=state.runAppId?`${selectedScopes[0]?.appName||state.runAppId} only`:"all configured apps";st.textContent=`Done · ${scopeLabel} · ${selectedScopes.length} separate PID row(s) · ${fetchApps.length} unique app pull(s) · ${state.rows.length.toLocaleString()} buckets · per-app timezone reporting${bad.length?` · ${bad.length} completeness issue(s)`:""}`;await persistSummary();}
   catch(err){st.textContent=`Unexpected error: ${err.message}`;}
   finally{$("runBtn").disabled=false;}
 }
@@ -689,9 +718,9 @@ function updateGlobalFilterSummary(groupCount){
   el.innerHTML=`Showing <b>${Number(count).toLocaleString()}</b> ${esc(groupNoun())}${selected.length?` · ${selected.map(x=>`<b>${esc(x)}</b>`).join(" · ")}`:" · All data"}`;
 }
 for(const [key,def] of Object.entries(FILTER_DEFS)){
-  const el=$(def.id);if(el)el.onchange=()=>{state.filters[key]=el.value;renderGlobalFilters();if(state.lastRun)render();};
+  const el=$(def.id);if(el)el.onchange=()=>{state.filters[key]=el.value;renderGlobalFilters();if(state.lastRun){render();persistSummary();}};
 }
-$("clearGlobalFilters").onclick=()=>{state.filters={pid:"",prt:"",account:"",app:"",appId:"",date:""};renderGlobalFilters();if(state.lastRun)render();};
+$("clearGlobalFilters").onclick=()=>{state.filters={pid:"",prt:"",account:"",app:"",appId:"",date:""};renderGlobalFilters();if(state.lastRun){render();persistSummary();}};
 $("dlContextBtn").onclick=()=>$("dlBtn").click();
 function groupKey(r){switch(state.groupBy){case"pid":return r.pid;case"prt":return r.prt||"(no PRT in report)";case"acct":return r.acct;case"app":return r.appName;case"app_id":return r.appId;case"pid_app":return `${r.pid} · ${r.appName}${r.configPrt?` · ${r.configPrt}`:""}`;case"site":return r.site||"(no site ID)";case"campaign":return r.campaign||"(no campaign)";case"date":return r.date;}}
 function aggregate(){
@@ -709,7 +738,7 @@ function render(){
   for(const g of shown){const cW=g.traffic?g.clean/g.traffic*100:0,bW=g.traffic?g.blocked/g.traffic*100:0,pW=g.traffic?g.pa/g.traffic*100:0;let sub="";if(state.groupBy==="pid")sub=[...g.prts].join(", ");else if(["prt","acct"].includes(state.groupBy))sub=[...g.apps].join(", ");else if(["site","campaign"].includes(state.groupBy))sub=[...g.pids].join(", ");const tr=document.createElement("tr");tr.innerHTML=`<td class="src">${esc(g.key)}${sub?`<span class="sub">${esc(sub)}</span>`:""}<div class="comp"><i class="c" style="width:${cW}%"></i><i class="b" style="width:${bW}%"></i><i class="p" style="width:${pW}%"></i></div></td><td>${g.traffic.toLocaleString()}</td><td>${g.installs.toLocaleString()}</td><td class="num-c">${g.clean.toLocaleString()}</td><td class="num-b">${g.blocked.toLocaleString()}</td><td class="num-p">${g.pa.toLocaleString()}</td><td class="${pctClass(g.blockedPct)}">${fmtPct(g.blockedPct)}</td><td class="${pctClass(g.paPct)}">${fmtPct(g.paPct)}</td><td class="${pctClass(g.fraudPct)}">${fmtPct(g.fraudPct)}</td>`;tb.appendChild(tr);}
   renderReasons();renderAlerts();const complete=!hardIssues().length;$("dlBtn").disabled=false;$("dlReasonsBtn").disabled=!complete;
 }
-$("groupSeg").onclick=e=>{const b=e.target.closest("button");if(!b)return;document.querySelectorAll("#groupSeg button").forEach(x=>x.classList.remove("on"));b.classList.add("on");state.groupBy=b.dataset.g;renderGlobalFilters();if(state.lastRun)render();};
+$("groupSeg").onclick=e=>{const b=e.target.closest("button");if(!b)return;document.querySelectorAll("#groupSeg button").forEach(x=>x.classList.remove("on"));b.classList.add("on");state.groupBy=b.dataset.g;renderGlobalFilters();if(state.lastRun){render();persistSummary();}};
 $("search").oninput=()=>{if(state.lastRun)render();};
 document.querySelectorAll("#tablePanel th[data-sort]").forEach(th=>th.onclick=()=>{const key=th.dataset.sort;if(state.sort.key===key)state.sort.dir=state.sort.dir==="asc"?"desc":"asc";else state.sort={key,dir:key==="key"?"asc":"desc"};render();});
 
