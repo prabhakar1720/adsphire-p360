@@ -62,6 +62,7 @@ REPORT_CACHE_DIR = Path(configured_report_cache_dir) if configured_report_cache_
 SAVED_APPS_FILE = DATA_DIR / "saved_apps.json"
 SAVED_EXCEL_META_FILE = DATA_DIR / "saved_excel_config.json"
 SAVED_EXCEL_WORKBOOK_FILE = DATA_DIR / "saved_excel_config.xlsx"
+SAVED_SUMMARY_FILE = DATA_DIR / "last_summary.json"
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_UNZIPPED_BYTES = 50 * 1024 * 1024
 MAX_ZIP_ENTRIES = 250
@@ -714,6 +715,40 @@ def admin():
 @login_required
 def dashboard():
     return send_file(DASHBOARD_FILE, mimetype="text/html")
+
+
+@app.route("/api/summary/latest", methods=["GET", "POST", "DELETE"])
+@login_required
+def saved_summary():
+    """Shared last successful dashboard summary, stored on the persistent disk."""
+    if request.method == "GET":
+        payload = load_json(SAVED_SUMMARY_FILE, None)
+        return jsonify({"summary": payload, "csrf": csrf_token()})
+    if not valid_csrf(request.headers.get("X-CSRF-Token")):
+        return jsonify({"error": "Invalid or expired session token."}), 400
+    if request.method == "DELETE":
+        SAVED_SUMMARY_FILE.unlink(missing_ok=True)
+        return jsonify({"ok": True})
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "Invalid summary payload."}), 400
+    rows = payload.get("rows", [])
+    statuses = payload.get("statuses", [])
+    if not isinstance(rows, list) or not isinstance(statuses, list):
+        return jsonify({"error": "Summary rows/statuses must be lists."}), 400
+    # Keep only report data and UI state; never save credentials or AppsFlyer tokens.
+    cleaned = {
+        "saved_at": datetime.now(timezone.utc).isoformat(),
+        "rows": rows,
+        "statuses": statuses,
+        "lastRun": payload.get("lastRun") if isinstance(payload.get("lastRun"), dict) else None,
+        "ui": payload.get("ui") if isinstance(payload.get("ui"), dict) else {},
+    }
+    try:
+        save_json(SAVED_SUMMARY_FILE, cleaned)
+    except (OSError, TypeError, ValueError) as exc:
+        return jsonify({"error": f"Could not save summary: {exc}"}), 500
+    return jsonify({"ok": True, "saved_at": cleaned["saved_at"]})
 
 
 @app.route("/targets")
