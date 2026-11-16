@@ -205,7 +205,7 @@ details.help{color:var(--dim);font-size:12.5px;line-height:1.65;margin-top:16px}
 <details class="help">
   <summary>Formulas, freshness & setup notes</summary>
   <p style="margin-top:8px"><b>Total traffic</b> = attributed installs + blocked installs. <b>Clean installs</b> = attributed installs − post-attribution installs. <b>Blocked %</b>, <b>PA %</b> and <b>Total fraud %</b> all use total traffic as denominator.<br>
-  Raw <code>installs_report</code> is used first so PRT/Site ID/Campaign breakdown stays available. If raw access fails, returns 0 rows, or no configured PID/PRT row matches, aggregate <code>partners_by_date_report</code> is automatically used for PID/App-level install volume. Aggregate fallback does not provide Site ID/Campaign install detail. Raw requests use a 1,000,000-row cap and the dashboard marks the run incomplete if the cap is reached.<br>
+  Raw <code>installs_report</code> is used first so PRT/Site ID/Campaign breakdown stays available. If raw access fails, returns no rows, reaches the row cap, or no configured PID/PRT row matches, aggregate <code>partners_by_date_report</code> is automatically used for PID/App-level install volume. Aggregate fallback does not provide Site ID/Campaign install detail. Unavailable counts and rates display —, never zero. Refresh old saved summaries after updating. Raw requests use a 1,000,000-row cap and the dashboard marks the run incomplete if the cap is reached.<br>
   Post-attribution data is updated later than real-time blocked data. Today/recent ranges are provisional and can change. Each enabled Apps Excel row is treated as a separate App + PID + optional PRT scope. Different PIDs are never merged in the default PID × App view. The orange Global Report Filters bar can filter every view by PID, PRT, Account, App, App ID and Day. KPIs, fraud reasons and filtered CSV exports follow the same scope. API calls for the same app are fetched once internally only to save quota; calculations remain separate. Each app uses its configured Reporting Timezone. The timezone value must match that app's AppsFlyer App Settings. AppsFlyer tokens are selected server-side from the PRT ID and are never sent to the browser. The most recently uploaded Excel configuration is saved on the persistent disk and automatically loaded for all team members until it is replaced or removed.</p>
 </details>
 </div>
@@ -433,12 +433,12 @@ function getRange(timezone="UTC"){const day=n=>tzDate(timezone,n);switch(state.r
 $("dateSeg").onclick=e=>{const b=e.target.closest("button");if(!b)return;document.querySelectorAll("#dateSeg button").forEach(x=>x.classList.remove("on"));b.classList.add("on");state.range=b.dataset.r;$("customDates").classList.toggle("show",state.range==="custom");};
 
 /* ---------- CSV parser / API ---------- */
-function forEachCSV(text,onRow){
+function forEachCSV(text,onRow,onHeaders=()=>{}){
   let row=[],cur="",quoted=false,headers=null,count=0;
   function emitCell(){row.push(cur);cur="";}
   function emitRow(){
     emitCell();
-    if(!headers){headers=row.map(h=>String(h).replace(/^\uFEFF/,"").trim().toLowerCase().replace(/\s+/g,"_"));}
+    if(!headers){headers=row.map(norm);onHeaders(headers);}
     else if(row.some(v=>String(v).length)){const o={};headers.forEach((h,i)=>o[h]=row[i]??"");onRow(o);count++;}
     row=[];
   }
@@ -451,7 +451,7 @@ function forEachCSV(text,onRow){
 }
 function field(r,names){for(const n of names){if(r[n]!==undefined && String(r[n]).trim()!=="")return String(r[n]).trim();}return "";}
 async function fetchReport(app,kind,path,from,to){
-  const p=new URLSearchParams({from,to,timezone:app.timezone||"UTC"});if(kind==="raw")p.set("maximum_rows",String(MAX_RAW_ROWS));
+  const p=new URLSearchParams({from,to,timezone:app.timezone||"UTC"});if(kind==="raw")p.set("maximum_rows",String(MAX_RAW_ROWS));else p.set("category","standard");
   const url=`/af/api/${kind==="raw"?"raw-data":"agg-data"}/export/app/${encodeURIComponent(app.appId)}/${path}/v5?${p}`;
   const res=await fetch(url,{headers:{"X-P360-PRT":app.prt,Accept:"text/csv"}});const text=await res.text();
   if(!res.ok){let detail=text.slice(0,220).replace(/\s+/g," ");try{detail=JSON.parse(text).error||detail;}catch(_){ }const e=new Error(`${res.status} · ${detail||path}`);e.status=res.status;throw e;}return text;
@@ -460,20 +460,24 @@ function bucketKey(r){return [r.scopeId,r.appId,r.acct,r.pid,r.prt,r.date,r.site
 function mergeBuckets(target,map){for(const r of map.values()){const k=bucketKey(r);const old=target.get(k);if(old)old.n+=r.n;else target.set(k,r);}}
 function commonDims(r,app,type){
   return {appId:app.appId,appName:app.appName,acct:app.account,type,
-    pid:field(r,["media_source","media_source_(pid)","pid"])||"(unknown PID)",
-    prt:field(r,["af_prt","agency","partner"]),
+    pid:field(r,["media_source","media_source_(pid)","media_source_pid","pid"])||"(unknown PID)",
+    prt:field(r,["af_prt","agency","agency_pmd_af_prt","agency_af_prt"]),
     date:(field(r,["install_time","event_time","date"])||"(no date)").slice(0,10),
     site:field(r,["af_siteid","site_id","siteid","af_sub_siteid"]),campaign:field(r,["campaign","campaign_name"]),reason:"",sub:"",n:1,scopeId:"",excelRow:null};
 }
 function matchScope(b,app){
   const exact=app.scopes.find(s=>s.pid===b.pid && s.prt && s.prt===b.prt);
   if(exact)return exact;
-  return app.scopes.find(s=>s.pid===b.pid && !s.prt)||null;
+  if(b.prt)return app.scopes.find(s=>normId(s.pid)===normId(b.pid)&&normId(s.prt)===normId(b.prt))||null;
+  // A missing agency column can be resolved only inside this authenticated PRT pull.
+  const candidates=app.scopes.filter(s=>normId(s.pid)===normId(b.pid)&&normId(s.prt)===normId(app.prt));
+  return candidates.length===1?candidates[0]:null;
 }
-function applyScope(b,scope){b.scopeId=scope.scopeId;b.excelRow=scope.excelRow;b.configPrt=scope.prt;b.appName=scope.appName;return b;}
+function applyScope(b,scope){b.pid=scope.pid;b.prt=scope.prt;b.scopeId=scope.scopeId;b.excelRow=scope.excelRow;b.configPrt=scope.prt;b.appName=scope.appName;return b;}
 function ingestRaw(text,app,type){
-  const map=new Map();let matched=0;
-  const count=forEachCSV(text,r=>{const b=commonDims(r,app,type);const scope=matchScope(b,app);if(!scope)return;applyScope(b,scope);matched++;if(type!=="installs"){b.reason=field(r,["blocked_reason","fraud_reason","detection_reason","validation_rule","reason"])||"(not reported)";b.sub=field(r,["blocked_sub_reason","fraud_sub_reason","validation_reason_value","sub_reason"]);}const k=bucketKey(b);const old=map.get(k);old?old.n++:map.set(k,b);});
+  const map=new Map();let matched=0,validSchema=false;
+  const count=forEachCSV(text,r=>{const b=commonDims(r,app,type);const scope=matchScope(b,app);if(!scope)return;applyScope(b,scope);matched++;if(type!=="installs"){b.reason=field(r,["blocked_reason","fraud_reason","detection_reason","validation_rule","reason"])||"(not reported)";b.sub=field(r,["blocked_sub_reason","fraud_sub_reason","validation_reason_value","sub_reason"]);}const k=bucketKey(b);const old=map.get(k);old?old.n++:map.set(k,b);},headers=>{validSchema=headers.some(k=>["media_source","media_source_pid","pid"].includes(k))&&headers.some(k=>["install_time","event_time","date"].includes(k));});
+  if(!validSchema)throw new Error("Raw response lacks recognized PID and date columns");
   return {map,count,matched,truncated:count>=MAX_RAW_ROWS};
 }
 function normId(v){return String(v??"").replace(/^\uFEFF/,"").trim().toLowerCase();}
@@ -496,7 +500,7 @@ function aggregatePid(r,app){
   return direct;
 }
 function aggregatePrt(r,app){
-  const direct=field(r,["af_prt","agency","agency/pmd","agency/pmd_(af_prt)","agency_pmd_(af_prt)","agency_(af_prt)","partner","partner_id"]);
+  const direct=field(r,["af_prt","agency","agency/pmd","agency/pmd_(af_prt)","agency_pmd_(af_prt)","agency_pmd_af_prt","agency_af_prt","agency_(af_prt)","agency_pmd","agency_af_prt"]);
   const raw=normId(direct);if(!raw)return "";
   const exact=app.scopes.find(s=>s.prt&&normId(s.prt)===raw);return exact?exact.prt:direct;
 }
@@ -508,21 +512,22 @@ function matchAggregateScope(b,app){
   if(b.prt){
     const exact=app.scopes.find(s=>normId(s.pid)===pidNorm&&s.prt&&normId(s.prt)===normId(b.prt));
     if(exact)return exact;
+    return null; // Never move an explicitly different agency into this PRT.
   }
   const pidScopes=app.scopes.filter(s=>normId(s.pid)===pidNorm);
   if(pidScopes.length===1)return pidScopes[0];
   return null;
 }
 function ingestAggregate(text,app){
-  const map=new Map();let count=0,matched=0,ambiguous=0,unmatched=0;
+  const map=new Map();let count=0,matched=0,ambiguous=0,unmatched=0;const covered=new Set();let validSchema=false;
   const unmatchedValues=new Set();
   forEachCSV(text,r=>{
     count++;
     const keys=Object.keys(r);
     const preferred=["installs","total_installs","attributed_installs","non_organic_installs"];
     const kInst=preferred.find(k=>keys.includes(k))||keys.find(k=>/(^|_)installs$/.test(k))||keys.find(k=>k.endsWith("_installs"));
-    const n=Math.round(parseFloat(String((kInst&&r[kInst])||"0").replace(/[,\s]/g,"")))||0;
-    if(!n)return;
+    const value=String(kInst?r[kInst]:"").replace(/[,\s]/g,"");
+    const n=Number(value);if(!kInst||!value||!Number.isInteger(n)||n<0)throw new Error("Aggregate install count is missing or invalid");
     const b=commonDims(r,app,"installs");
     b.pid=aggregatePid(r,app)||b.pid;
     b.prt=aggregatePrt(r,app)||"";
@@ -535,61 +540,61 @@ function ingestAggregate(text,app){
     }
     // Canonical configured values avoid case/format mismatches in grouping.
     b.pid=scope.pid;b.prt=scope.prt||b.prt;
-    applyScope(b,scope);matched+=n;b.n=n;
+    applyScope(b,scope);covered.add(scope.scopeId);matched+=n;b.n=n;
     b.date=(field(r,["date","install_date","day"])||b.date).slice(0,10);
     b.campaign=field(r,["campaign","campaign_name"]);
     b.site="";
     const k=bucketKey(b);const old=map.get(k);old?old.n+=n:map.set(k,b);
-  });
-  return{map,count,matched,ambiguous,unmatched,unmatchedValues:[...unmatchedValues].slice(0,8),truncated:false};
+  },headers=>{validSchema=headers.some(k=>["installs","total_installs","attributed_installs","non_organic_installs"].includes(k))&&headers.some(k=>["media_source","media_source_pid","pid","partner","partner_pid"].includes(k))&&headers.some(k=>["date","install_date","day"].includes(k));});
+  if(!validSchema)throw new Error("Aggregate response lacks recognized PID, date and install columns");
+  // A valid empty report is a real zero; an unrecognized/mismatched report is not.
+  if(count===0)app.scopes.forEach(scope=>covered.add(scope.scopeId));
+  return{map,count,matched,covered:[...covered],ambiguous,unmatched,unmatchedValues:[...unmatchedValues].slice(0,8),truncated:false};
 }
-function reportStatus(app,report,status,detail={}){state.statuses.push({appId:app.appId,appName:app.appName,timezone:app.timezone,range:app.currentRange,report,status,...detail});}
+function reportStatus(app,report,status,detail={}){state.statuses.push({appId:app.appId,appName:app.appName,timezone:app.timezone,prt:app.prt,range:app.currentRange,report,status,...detail});}
 async function processApp(app,target,progress){
   app.currentRange=getRange(app.timezone||"UTC");
-
-  // Install volume strategy:
-  // 1) Prefer raw installs for Site ID / Campaign / PRT detail.
-  // 2) If raw access fails, raw is empty, or none of the configured PID scopes match,
-  //    use AppsFlyer aggregate partners_by_date_report for PID/App-level install volume.
-  let rawInstallError=null;
-  let rawInstallOut=null;
+  const local=new Map(),availability={installs:false,blocked:false,pa:false,installMode:"unavailable"};
+  let installCoverage=new Set(),rawError;
   try{
     progress(app,"Attributed installs");
-    rawInstallOut=ingestRaw(await fetchReport(app,"raw","installs_report",...app.currentRange),app,"installs");
-    if(rawInstallOut.truncated){
-      mergeBuckets(target,rawInstallOut.map);
-      reportStatus(app,"Attributed installs","truncated",{rows:rawInstallOut.count,matched:rawInstallOut.matched,mode:"raw",message:"Raw report row cap reached."});
-    }else if(rawInstallOut.count>0 && rawInstallOut.matched>0){
-      mergeBuckets(target,rawInstallOut.map);
-      reportStatus(app,"Attributed installs","ok",{rows:rawInstallOut.count,matched:rawInstallOut.matched,mode:"raw"});
-    }else{
-      rawInstallError=new Error(rawInstallOut.count===0
-        ? "Raw installs report returned 0 rows"
-        : `Raw installs had ${rawInstallOut.count} row(s), but 0 matched configured PID/PRT scope(s)`);
-    }
-  }catch(err){rawInstallError=err;}
-
-  if(rawInstallError){
+    const out=ingestRaw(await fetchReport(app,"raw","installs_report",...app.currentRange),app,"installs");
+    if(out.truncated)throw new Error("Raw report row cap reached");
+    if(out.count===0)throw new Error("Raw installs returned no rows; checking aggregate totals");
+    if(!out.matched)throw new Error("Raw installs did not match configured PID/PRT rows");
+    mergeBuckets(local,out.map);availability.installs=true;availability.installMode="raw";
+    installCoverage=new Set(app.scopes.map(s=>s.scopeId));
+    reportStatus(app,"Attributed installs","ok",{rows:out.count,matched:out.matched,mode:"raw"});
+  }catch(err){rawError=err;}
+  if(rawError){
     try{
       progress(app,"Installs aggregate fallback");
-      const aggOut=ingestAggregate(await fetchReport(app,"agg","partners_by_date_report",...app.currentRange),app);
-      mergeBuckets(target,aggOut.map);
-      const ambiguityNote=aggOut.ambiguous?` ${aggOut.ambiguous} install(s) could not be assigned because the same App + PID is configured under multiple PRT rows.`:"";
-      const unmatchedNote=aggOut.unmatched?` ${aggOut.unmatched} install(s) did not match configured PID(s). Seen values: ${aggOut.unmatchedValues.join(", ")||"PID column not found"}.`:"";
-      const fallbackStatus=aggOut.matched>0?"fallback":"failed";
-      reportStatus(app,"Attributed installs",fallbackStatus,{
-        rows:aggOut.count,matched:aggOut.matched,mode:"aggregate",
-        message:`${rawInstallError.message}. Aggregate install volume matched by App + PID; Site ID/Campaign detail is unavailable.${ambiguityNote}${unmatchedNote}`
-      });
-    }catch(aggErr){
-      reportStatus(app,"Attributed installs","failed",{message:`Raw: ${rawInstallError.message}; Aggregate: ${aggErr.message}`});
+      const out=ingestAggregate(await fetchReport(app,"agg","partners_by_date_report",...app.currentRange),app);
+      mergeBuckets(local,out.map);installCoverage=new Set(out.covered);availability.installMode="aggregate";
+      availability.installs=app.scopes.every(s=>installCoverage.has(s.scopeId));
+      reportStatus(app,"Attributed installs",availability.installs?"fallback":"failed",{rows:out.count,matched:out.matched,mode:"aggregate",
+        message:`${rawError.message}. Aggregate coverage: ${out.covered.length}/${app.scopes.length} PID/PRT rows. Site ID/Campaign install detail is unavailable. Unmatched installs: ${out.unmatched}; ambiguous: ${out.ambiguous}.`});
+    }catch(err){reportStatus(app,"Attributed installs","failed",{message:`Raw: ${rawError.message}; Aggregate: ${err.message}`});}
+  }
+  for(const [type,label,path] of [["blocked","Blocked installs","blocked_installs_report"],["pa","Post-attribution","detection"]]){
+    try{
+      progress(app,label);const out=ingestRaw(await fetchReport(app,"raw",path,...app.currentRange),app,type);
+      mergeBuckets(local,out.map);availability[type]=!out.truncated;
+      reportStatus(app,label,out.truncated?"truncated":"ok",{rows:out.count,matched:out.matched,mode:"raw"});
+    }catch(err){reportStatus(app,label,"failed",{message:err.message});}
+  }
+  // Zero-count scope/day rows keep failed reports and genuine zero days visible.
+  const populatedDays=new Set([...local.values()].map(r=>r.scopeId+"|"+r.date));
+  for(const scope of app.scopes){
+    for(let date=app.currentRange[0];date<=app.currentRange[1];){
+      const hasRows=populatedDays.has(scope.scopeId+"|"+date);
+      const row=applyScope(commonDims({date},app,"installs"),scope);row.n=0;
+      const key=bucketKey(row);if(!hasRows&&!local.has(key))local.set(key,row);
+      const next=new Date(date+"T00:00:00Z");next.setUTCDate(next.getUTCDate()+1);date=next.toISOString().slice(0,10);
     }
   }
-
-  try{progress(app,"Blocked installs");const out=ingestRaw(await fetchReport(app,"raw","blocked_installs_report",...app.currentRange),app,"blocked");mergeBuckets(target,out.map);reportStatus(app,"Blocked installs",out.truncated?"truncated":"ok",{rows:out.count,matched:out.matched,mode:"raw"});}
-  catch(err){reportStatus(app,"Blocked installs","failed",{message:err.message});}
-  try{progress(app,"Post-attribution");const out=ingestRaw(await fetchReport(app,"raw","detection",...app.currentRange),app,"pa");mergeBuckets(target,out.map);reportStatus(app,"Post-attribution",out.truncated?"truncated":"ok",{rows:out.count,matched:out.matched,mode:"raw"});}
-  catch(err){reportStatus(app,"Post-attribution","failed",{message:err.message});}
+  for(const row of local.values())row.availability={...availability,installs:installCoverage.has(row.scopeId)};
+  mergeBuckets(target,local);
 }
 async function pool(items,limit,worker){let next=0;const runners=Array.from({length:Math.min(limit,items.length)},async()=>{while(next<items.length){const i=next++;await worker(items[i],i);}});await Promise.all(runners);}
 
@@ -723,19 +728,45 @@ for(const [key,def] of Object.entries(FILTER_DEFS)){
 $("clearGlobalFilters").onclick=()=>{state.filters={pid:"",prt:"",account:"",app:"",appId:"",date:""};renderGlobalFilters();if(state.lastRun){render();persistSummary();}};
 $("dlContextBtn").onclick=()=>$("dlBtn").click();
 function groupKey(r){switch(state.groupBy){case"pid":return r.pid;case"prt":return r.prt||"(no PRT in report)";case"acct":return r.acct;case"app":return r.appName;case"app_id":return r.appId;case"pid_app":return `${r.pid} · ${r.appName}${r.configPrt?` · ${r.configPrt}`:""}`;case"site":return r.site||"(no site ID)";case"campaign":return r.campaign||"(no campaign)";case"date":return r.date;}}
-function aggregate(){
-  const map=new Map();for(const r of filteredRows()){const k=groupKey(r);if(!map.has(k))map.set(k,{key:k,installs:0,blocked:0,pa:0,apps:new Set(),prts:new Set(),pids:new Set()});const g=map.get(k);g[r.type] += r.n;g.apps.add(r.appName);if(r.prt)g.prts.add(r.prt);if(r.pid)g.pids.add(r.pid);}
-  return [...map.values()].map(g=>{g.traffic=g.installs+g.blocked;g.clean=Math.max(0,g.installs-g.pa);g.blockedPct=pct(g.blocked,g.traffic);g.paPct=pct(g.pa,g.traffic);g.fraudPct=pct(g.blocked+g.pa,g.traffic);return g;});
+function rowAvailability(r){
+  // Saved summaries from older versions have no reliable per-PRT coverage. Refresh them.
+  const a=r.availability||{};
+  return {...a,installs:!!a.installs&&(!["site","campaign"].includes(state.groupBy)||a.installMode==="raw")};
 }
+function metricGroup(key){return {key,installs:0,blocked:0,pa:0,available:{installs:true,blocked:true,pa:true},apps:new Set(),prts:new Set(),pids:new Set()};}
+function addMetricRow(g,r){
+  g[r.type]+=r.n;const a=rowAvailability(r);
+  for(const type of ["installs","blocked","pa"])g.available[type]=g.available[type]&&!!a[type];
+  g.apps.add(r.appName);if(r.prt)g.prts.add(r.prt);if(r.pid)g.pids.add(r.pid);
+}
+function finishMetrics(g){
+  for(const type of ["installs","blocked","pa"])if(!g.available[type])g[type]=null;
+  g.traffic=g.installs!==null&&g.blocked!==null?g.installs+g.blocked:null;
+  const aligned=g.installs!==null&&g.pa!==null&&g.pa<=g.installs;
+  g.clean=aligned?g.installs-g.pa:null;
+  g.blockedPct=aligned&&g.traffic!==null?pct(g.blocked,g.traffic):null;
+  g.paPct=aligned&&g.traffic!==null?pct(g.pa,g.traffic):null;
+  g.fraudPct=aligned&&g.traffic!==null?pct(g.blocked+g.pa,g.traffic):null;
+  g.complete=aligned&&g.blocked!==null;return g;
+}
+function aggregate(){
+  const map=new Map();for(const r of filteredRows()){const k=groupKey(r);if(!map.has(k))map.set(k,metricGroup(k));addMetricRow(map.get(k),r);}
+  return [...map.values()].map(finishMetrics);
+}
+const fmtCount=v=>v===null?"—":v.toLocaleString();
 const pct=(n,d)=>d>0?n/d*100:null;const fmtPct=v=>v===null?"—":v.toFixed(2)+"%";const pctClass=v=>v===null?"na":v>=25?"pct-hi":v>=10?"pct-mid":"pct-lo";
 function sortedGroups(groups){const {key,dir}=state.sort;const m=dir==="asc"?1:-1;return groups.sort((a,b)=>{const av=a[key],bv=b[key];if(typeof av==="string")return av.localeCompare(bv)*m;return ((av??-Infinity)-(bv??-Infinity))*m;});}
 function render(){
   renderGlobalFilters();
   const groups=aggregate();const q=$("search").value.trim().toLowerCase();const shown=sortedGroups(q?groups.filter(g=>g.key.toLowerCase().includes(q)):groups);updateGlobalFilterSummary(groups.length);
-  const T=groups.reduce((a,g)=>({installs:a.installs+g.installs,blocked:a.blocked+g.blocked,pa:a.pa+g.pa}),{installs:0,blocked:0,pa:0});const traffic=T.installs+T.blocked;const clean=Math.max(0,T.installs-T.pa);
-  $("kTraffic").textContent=traffic.toLocaleString();$("kClean").textContent=clean.toLocaleString();$("kBlocked").textContent=T.blocked.toLocaleString();$("kPA").textContent=T.pa.toLocaleString();$("kBlockedPct").textContent=fmtPct(pct(T.blocked,traffic))+" of total traffic";$("kPAPct").textContent=fmtPct(pct(T.pa,traffic))+" of total traffic";$("kFraud").textContent=fmtPct(pct(T.blocked+T.pa,traffic));$("kpis").style.display="";$("tablePanel").style.display="";
+  const T=metricGroup("total");
+  for(const g of groups)for(const type of ["installs","blocked","pa"]){T.available[type]=T.available[type]&&g[type]!==null;T[type]+=g[type]||0;}
+  finishMetrics(T);
+  // A valid grand total must not conceal an inconsistent subgroup.
+  if(groups.some(g=>!g.complete)){T.clean=null;T.blockedPct=null;T.paPct=null;T.fraudPct=null;}
+  $("kTraffic").textContent=fmtCount(T.traffic);$("kClean").textContent=fmtCount(T.clean);$("kBlocked").textContent=fmtCount(T.blocked);$("kPA").textContent=fmtCount(T.pa);$("kBlockedPct").textContent=fmtPct(T.blockedPct)+" of total traffic";$("kPAPct").textContent=fmtPct(T.paPct)+" of total traffic";$("kFraud").textContent=fmtPct(T.fraudPct);$("kpis").style.display="";$("tablePanel").style.display="";
   const tb=$("tbody");tb.innerHTML="";$("emptyMsg").style.display=shown.length?"none":"";
-  for(const g of shown){const cW=g.traffic?g.clean/g.traffic*100:0,bW=g.traffic?g.blocked/g.traffic*100:0,pW=g.traffic?g.pa/g.traffic*100:0;let sub="";if(state.groupBy==="pid")sub=[...g.prts].join(", ");else if(["prt","acct"].includes(state.groupBy))sub=[...g.apps].join(", ");else if(["site","campaign"].includes(state.groupBy))sub=[...g.pids].join(", ");const tr=document.createElement("tr");tr.innerHTML=`<td class="src">${esc(g.key)}${sub?`<span class="sub">${esc(sub)}</span>`:""}<div class="comp"><i class="c" style="width:${cW}%"></i><i class="b" style="width:${bW}%"></i><i class="p" style="width:${pW}%"></i></div></td><td>${g.traffic.toLocaleString()}</td><td>${g.installs.toLocaleString()}</td><td class="num-c">${g.clean.toLocaleString()}</td><td class="num-b">${g.blocked.toLocaleString()}</td><td class="num-p">${g.pa.toLocaleString()}</td><td class="${pctClass(g.blockedPct)}">${fmtPct(g.blockedPct)}</td><td class="${pctClass(g.paPct)}">${fmtPct(g.paPct)}</td><td class="${pctClass(g.fraudPct)}">${fmtPct(g.fraudPct)}</td>`;tb.appendChild(tr);}
+  for(const g of shown){const cW=g.complete&&g.traffic?g.clean/g.traffic*100:0,bW=g.complete&&g.traffic?g.blocked/g.traffic*100:0,pW=g.complete&&g.traffic?g.pa/g.traffic*100:0;let sub="";if(state.groupBy==="pid")sub=[...g.prts].join(", ");else if(["prt","acct"].includes(state.groupBy))sub=[...g.apps].join(", ");else if(["site","campaign"].includes(state.groupBy))sub=[...g.pids].join(", ");const tr=document.createElement("tr");tr.innerHTML=`<td class="src">${esc(g.key)}${!g.complete?`<span class="sub">Incomplete data · rates unavailable</span>`:""}${sub?`<span class="sub">${esc(sub)}</span>`:""}<div class="comp"><i class="c" style="width:${cW}%"></i><i class="b" style="width:${bW}%"></i><i class="p" style="width:${pW}%"></i></div></td><td>${fmtCount(g.traffic)}</td><td>${fmtCount(g.installs)}</td><td class="num-c">${fmtCount(g.clean)}</td><td class="num-b">${fmtCount(g.blocked)}</td><td class="num-p">${fmtCount(g.pa)}</td><td class="${pctClass(g.blockedPct)}">${fmtPct(g.blockedPct)}</td><td class="${pctClass(g.paPct)}">${fmtPct(g.paPct)}</td><td class="${pctClass(g.fraudPct)}">${fmtPct(g.fraudPct)}</td>`;tb.appendChild(tr);}
   renderReasons();renderAlerts();const complete=!hardIssues().length;$("dlBtn").disabled=false;$("dlReasonsBtn").disabled=!complete;
 }
 $("groupSeg").onclick=e=>{const b=e.target.closest("button");if(!b)return;document.querySelectorAll("#groupSeg button").forEach(x=>x.classList.remove("on"));b.classList.add("on");state.groupBy=b.dataset.g;renderGlobalFilters();if(state.lastRun){render();persistSummary();}};
@@ -753,11 +784,12 @@ function renderAlerts(){
   const issues=[];const bad=hardIssues();if(bad.length)issues.push(`${bad.length} required report(s) failed or reached the row cap. Metrics may be partial; Reasons CSV is disabled.`);
   const fallback=state.statuses.filter(s=>s.status==="fallback");if(fallback.length)issues.push(`${fallback.length} app(s) used aggregate install fallback. PRT, Site ID and Campaign install detail can be incomplete.`);
   if(state.range==="today"||state.range==="yesterday")issues.push("Recent post-attribution data is provisional and can change after the next AppsFlyer refresh.");
-  const over=aggregate().filter(g=>g.pa>g.installs);if(over.length)issues.push(`${over.length} group(s) have more PA installs than attributed installs. Check date, filter and report alignment.`);
+  const incomplete=aggregate().filter(g=>!g.complete);if(incomplete.length)issues.push(`${incomplete.length} group(s) lack complete, aligned data. — means unavailable, not zero. Refresh saved summaries after installing this update.`);
+  const over=aggregate().filter(g=>g.pa!==null&&g.installs!==null&&g.pa>g.installs);if(over.length)issues.push(`${over.length} group(s) have more PA installs than attributed installs. Check date, filter and report alignment.`);
   if(!issues.length){$("alerts").classList.remove("show");return;}$("alerts").classList.add("show");$("alertHead").textContent=bad.length?"Data completeness warning":"Important notes";$("alertBody").innerHTML=issues.map(x=>`• ${esc(x)}`).join("<br>");
 }
 function renderStatuses(){
-  $("statusPanel").style.display="";const byApp=new Map();for(const s of state.statuses){const k=s.appId+"|"+(s.timezone||"UTC");if(!byApp.has(k))byApp.set(k,{name:s.appName,timezone:s.timezone||"UTC",range:s.range,items:[]});byApp.get(k).items.push(s);}$("statusGrid").innerHTML=[...byApp.values()].map(a=>`<div class="status-card"><h3>${esc(a.name)} <span class="sub">· ${esc(a.timezone)}${a.range?` · ${esc(a.range[0])} → ${esc(a.range[1])}`:""}</span></h3>${a.items.map(s=>`<div class="status-line"><span title="${esc(s.message||"")}">${esc(s.report)}${s.mode?` · ${esc(s.mode)}`:""}${s.rows!==undefined?` · ${Number(s.rows).toLocaleString()} rows`:""}${s.matched!==undefined?` · ${Number(s.matched).toLocaleString()} matched`:""}</span><span class="badge ${s.status==="ok"?"ok":s.status==="failed"||s.status==="truncated"?"fail":"warn"}">${esc(s.status)}</span></div>`).join("")}</div>`).join("");
+  $("statusPanel").style.display="";const byApp=new Map();for(const s of state.statuses){const k=s.appId+"|"+(s.prt||"unknown PRT")+"|"+(s.timezone||"UTC");if(!byApp.has(k))byApp.set(k,{name:s.appName,prt:s.prt||"unknown PRT",timezone:s.timezone||"UTC",range:s.range,items:[]});byApp.get(k).items.push(s);}$("statusGrid").innerHTML=[...byApp.values()].map(a=>`<div class="status-card"><h3>${esc(a.name)} <span class="sub">· ${esc(a.prt)} · ${esc(a.timezone)}${a.range?` · ${esc(a.range[0])} → ${esc(a.range[1])}`:""}</span></h3>${a.items.map(s=>`<div class="status-line"><span title="${esc(s.message||"")}">${esc(s.report)}${s.mode?` · ${esc(s.mode)}`:""}${s.rows!==undefined?` · ${Number(s.rows).toLocaleString()} rows`:""}${s.matched!==undefined?` · ${Number(s.matched).toLocaleString()} matched`:""}</span><span class="badge ${s.status==="ok"?"ok":s.status==="failed"||s.status==="truncated"?"fail":"warn"}">${esc(s.status)}</span></div>`).join("")}</div>`).join("");
 }
 
 /* ---------- CSV ---------- */
@@ -768,15 +800,15 @@ $("dlBtn").onclick=()=>{
   const map=new Map();
   for(const r of filteredRows()){
     const source=groupKey(r),k=[r.date,r.appId,r.pid,r.prt||"",source].join("\u0001");
-    if(!map.has(k))map.set(k,{date:r.date,app:r.appName,appId:r.appId,pid:r.pid,prt:r.prt||"",source,installs:0,blocked:0,pa:0});
-    map.get(k)[r.type]+=r.n;
+    if(!map.has(k))map.set(k,{...metricGroup(source),date:r.date,app:r.appName,appId:r.appId,pid:r.pid,prt:r.prt||"",source});
+    addMetricRow(map.get(k),r);
   }
   const lines=[["date","grouping","app","app_id","pid","prt","site_id","campaign","source","total_traffic","attributed_installs","clean_installs","blocked_installs","pa_installs","blocked_pct","pa_pct","total_fraud_pct","data_completeness"].join(",")];
   const completeness=hardIssues().length?"PARTIAL":"COMPLETE";
   for(const g of [...map.values()].sort((a,b)=>a.date.localeCompare(b.date)||(b.installs+b.blocked)-(a.installs+a.blocked))){
-    const t=g.installs+g.blocked;
+    finishMetrics(g);const t=g.traffic;
     const siteId=state.groupBy==="site"?g.source:"";const campaign=state.groupBy==="campaign"?g.source:"";
-    lines.push([g.date,state.groupBy,csvCell(g.app),csvCell(g.appId),csvCell(g.pid),csvCell(g.prt),csvCell(siteId),csvCell(campaign),csvCell(g.source),t,g.installs,Math.max(0,g.installs-g.pa),g.blocked,g.pa,fmtPct(pct(g.blocked,t)),fmtPct(pct(g.pa,t)),fmtPct(pct(g.blocked+g.pa,t)),completeness].join(","));
+    lines.push([g.date,state.groupBy,csvCell(g.app),csvCell(g.appId),csvCell(g.pid),csvCell(g.prt),csvCell(siteId),csvCell(campaign),csvCell(g.source),t??"",g.installs??"",g.clean??"",g.blocked??"",g.pa??"",fmtPct(g.blockedPct),fmtPct(g.paPct),fmtPct(g.fraudPct),g.complete?completeness:"PARTIAL"].join(","));
   }
   const tagParts=Object.entries(state.filters).filter(([,v])=>v).map(([k,v])=>`${k}-${String(v).replace(/[^a-z0-9]+/gi,"_")}`);
   const filterTag=tagParts.length?`_${tagParts.join("_")}`:"_all_data";
