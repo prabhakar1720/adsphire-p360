@@ -77,7 +77,7 @@ RAW_REPORTS = {
 }
 AGG_REPORTS = {"partners_by_date_report"}
 PROTECT360_PARTNER_REPORTS = {"blocked_installs_report", "detection"}
-ALLOWED_TIMEZONES = {"UTC", "Asia/Kolkata", "Asia/Manila", "Asia/Jakarta"}
+ALLOWED_TIMEZONES = {"UTC", "Asia/Kolkata", "Asia/Manila", "Asia/Jakarta", "Asia/Ho_Chi_Minh"}
 
 app = Flask(__name__)
 app.secret_key = os.getenv("SECRET_KEY") or secrets.token_hex(32)

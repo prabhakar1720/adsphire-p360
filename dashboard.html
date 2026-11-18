@@ -109,7 +109,7 @@ details.help{color:var(--dim);font-size:12.5px;line-height:1.65;margin-top:16px}
     <div><label>App ID</label><input id="mAppId" type="text" placeholder="in.upstox.app" required></div>
     <div><label>Media Source / PID</label><input id="mPid" type="text" placeholder="adsphiremx8_int" required></div>
     <div><label>PRT ID</label><input id="mPrt" type="text" list="prtOptions" placeholder="adsphirein749" required><datalist id="prtOptions"></datalist></div>
-    <div><label>Reporting Timezone</label><select id="mTimezone"><option>Asia/Kolkata</option><option>Asia/Manila</option><option>Asia/Jakarta</option><option>UTC</option></select></div>
+    <div><label>Reporting Timezone</label><select id="mTimezone"><option>Asia/Kolkata</option><option>Asia/Manila</option><option>Asia/Jakarta</option><option value="Asia/Ho_Chi_Minh">Vietnam — Asia/Ho_Chi_Minh (UTC+7)</option><option>UTC</option></select></div>
     <div><label>Notes</label><input id="mNotes" type="text" placeholder="Optional"></div>
     <button class="btn primary manual-submit" type="submit">Save App Row</button>
   </form>
@@ -230,7 +230,8 @@ const TZ_ALIASES={
   "utc":"UTC","gmt":"UTC",
   "india":"Asia/Kolkata","in":"Asia/Kolkata","ist":"Asia/Kolkata","asia/kolkata":"Asia/Kolkata",
   "philippines":"Asia/Manila","philippine":"Asia/Manila","ph":"Asia/Manila","pht":"Asia/Manila","asia/manila":"Asia/Manila",
-  "indonesia":"Asia/Jakarta","id":"Asia/Jakarta","wib":"Asia/Jakarta","jakarta":"Asia/Jakarta","asia/jakarta":"Asia/Jakarta"
+  "indonesia":"Asia/Jakarta","id":"Asia/Jakarta","wib":"Asia/Jakarta","jakarta":"Asia/Jakarta","asia/jakarta":"Asia/Jakarta",
+  "vietnam":"Asia/Ho_Chi_Minh","viet nam":"Asia/Ho_Chi_Minh","việt nam":"Asia/Ho_Chi_Minh","vn":"Asia/Ho_Chi_Minh","vnm":"Asia/Ho_Chi_Minh","ict":"Asia/Ho_Chi_Minh","hanoi":"Asia/Ho_Chi_Minh","ho chi minh":"Asia/Ho_Chi_Minh","asia/ho_chi_minh":"Asia/Ho_Chi_Minh","asia/saigon":"Asia/Ho_Chi_Minh"
 };
 function resolveTimezone(r,appName,appId){
   const raw=String(pick(r,["reporting_timezone","timezone","report_timezone","time_zone","tz"])).trim();
