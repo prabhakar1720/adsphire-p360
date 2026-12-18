@@ -451,8 +451,8 @@ function forEachCSV(text,onRow,onHeaders=()=>{}){
   if(cur.length||row.length)emitRow();return count;
 }
 function field(r,names){for(const n of names){if(r[n]!==undefined && String(r[n]).trim()!=="")return String(r[n]).trim();}return "";}
-async function fetchReport(app,kind,path,from,to){
-  const p=new URLSearchParams({from,to,timezone:app.timezone||"UTC"});if(kind==="raw")p.set("maximum_rows",String(MAX_RAW_ROWS));else p.set("category","standard");
+async function fetchReport(app,kind,path,from,to,pid=""){
+  const p=new URLSearchParams({from,to,timezone:app.timezone||"UTC"});if(kind==="raw")p.set("maximum_rows",String(MAX_RAW_ROWS));else {p.set("category","standard");if(pid)p.set("media_source",pid);}
   const url=`/af/api/${kind==="raw"?"raw-data":"agg-data"}/export/app/${encodeURIComponent(app.appId)}/${path}/v5?${p}`;
   const res=await fetch(url,{headers:{"X-P360-PRT":app.prt,Accept:"text/csv"}});const text=await res.text();
   if(!res.ok){let detail=text.slice(0,220).replace(/\s+/g," ");try{detail=JSON.parse(text).error||detail;}catch(_){ }const e=new Error(`${res.status} · ${detail||path}`);e.status=res.status;throw e;}return text;
@@ -488,17 +488,14 @@ function configuredPidFromValue(value,app){
   // so a conservative starts-with/contained check is used as a fallback.
   const exact=app.scopes.find(s=>normId(s.pid)===raw);if(exact)return exact.pid;
   const loose=app.scopes.find(s=>{
-    const pid=normId(s.pid);return pid&&(raw.startsWith(pid+" ")||raw.startsWith(pid+"(")||raw.includes(" "+pid+" "));
+    const pid=normId(s.pid);return pid&&(raw.startsWith(pid+" ")||raw.startsWith(pid+"(")||raw.endsWith("("+pid+")"));
   });
   return loose?loose.pid:"";
 }
 function aggregatePid(r,app){
-  const direct=field(r,["media_source","media_source_(pid)","media_source_pid","media_source__pid_","pid","partner_(pid)","partner_pid"]);
-  const matched=configuredPidFromValue(direct,app);if(matched)return matched;
-  // AppsFlyer account/report variants can rename the PID column. Scan the
-  // aggregate row values and map only values matching a configured PID.
-  for(const value of Object.values(r)){const pid=configuredPidFromValue(value,app);if(pid)return pid;}
-  return direct;
+  // Never infer a PID from a campaign name or an unrelated CSV cell.
+  const direct=field(r,["media_source_pid","pid","partner_pid","media_source","partner"]);
+  return configuredPidFromValue(direct,app)||direct;
 }
 function aggregatePrt(r,app){
   const direct=field(r,["af_prt","agency","agency/pmd","agency/pmd_(af_prt)","agency_pmd_(af_prt)","agency_pmd_af_prt","agency_af_prt","agency_(af_prt)","agency_pmd","agency_af_prt"]);
@@ -519,26 +516,28 @@ function matchAggregateScope(b,app){
   if(pidScopes.length===1)return pidScopes[0];
   return null;
 }
+// This request uses the UA report only (reattr=false by default).
+const installColumns=["installs","total_installs","attributed_installs","non_organic_installs","attributions"];
 function ingestAggregate(text,app){
   const map=new Map();let count=0,matched=0,ambiguous=0,unmatched=0;const covered=new Set();let validSchema=false;
   const unmatchedValues=new Set();
   forEachCSV(text,r=>{
     count++;
     const keys=Object.keys(r);
-    const preferred=["installs","total_installs","attributed_installs","non_organic_installs"];
-    const kInst=preferred.find(k=>keys.includes(k))||keys.find(k=>/(^|_)installs$/.test(k))||keys.find(k=>k.endsWith("_installs"));
-    const value=String(kInst?r[kInst]:"").replace(/[,\s]/g,"");
-    const n=Number(value);if(!kInst||!value||!Number.isInteger(n)||n<0)throw new Error("Aggregate install count is missing or invalid");
+    const preferred=installColumns;
+    const kInst=preferred.find(k=>keys.includes(k));
     const b=commonDims(r,app,"installs");
     b.pid=aggregatePid(r,app)||b.pid;
     b.prt=aggregatePrt(r,app)||"";
     const scope=matchAggregateScope(b,app);
     if(!scope){
       const samePid=app.scopes.filter(s=>normId(s.pid)===normId(b.pid));
-      if(samePid.length>1)ambiguous+=n;else unmatched+=n;
+      if(samePid.length>1)ambiguous++;else unmatched++;
       unmatchedValues.add(b.pid||"(PID column not found)");
       return;
     }
+    const value=String(kInst?r[kInst]:"").replace(/[,\s]/g,"");
+    const n=Number(value);if(!kInst||!value||!Number.isInteger(n)||n<0)throw new Error("Aggregate install count is missing or invalid");
     // Canonical configured values avoid case/format mismatches in grouping.
     b.pid=scope.pid;b.prt=scope.prt||b.prt;
     applyScope(b,scope);covered.add(scope.scopeId);matched+=n;b.n=n;
@@ -546,11 +545,36 @@ function ingestAggregate(text,app){
     b.campaign=field(r,["campaign","campaign_name"]);
     b.site="";
     const k=bucketKey(b);const old=map.get(k);old?old.n+=n:map.set(k,b);
-  },headers=>{validSchema=headers.some(k=>["installs","total_installs","attributed_installs","non_organic_installs"].includes(k))&&headers.some(k=>["media_source","media_source_pid","pid","partner","partner_pid"].includes(k))&&headers.some(k=>["date","install_date","day"].includes(k));});
+  },headers=>{validSchema=headers.some(k=>installColumns.includes(k))&&headers.some(k=>["media_source","media_source_pid","pid","partner","partner_pid"].includes(k))&&headers.some(k=>["date","install_date","day"].includes(k));});
+  if(count>=MAX_RAW_ROWS)throw new Error("Aggregate row cap reached");
   if(!validSchema)throw new Error("Aggregate response lacks recognized PID, date and install columns");
-  // A valid empty report is a real zero; an unrecognized/mismatched report is not.
-  if(count===0)app.scopes.forEach(scope=>covered.add(scope.scopeId));
   return{map,count,matched,covered:[...covered],ambiguous,unmatched,unmatchedValues:[...unmatchedValues].slice(0,8),truncated:false};
+}
+async function aggregateInstalls(app){
+  const map=new Map(),covered=new Set(),notes=[];
+  let count=0,matched=0;
+  async function pull(scopes,pid=""){
+    const csv=await fetchReport(app,"agg","partners_by_date_report",...app.currentRange,pid);
+    const out=ingestAggregate(csv,{...app,scopes});
+    mergeBuckets(map,out.map);
+    for(const id of out.covered)covered.add(id);
+    count+=out.count;matched+=out.matched;
+    if(!out.covered.length)notes.push((pid||"All sources")+": "+(out.count?"No matching PID/PRT":"Empty report"));
+  }
+  const stop=e=>[401,429].includes(e.status)||e.status===403&&!/row|size|limit exceeded.*rows/i.test(e.message);
+  let retry=true;
+  try{await pull(app.scopes);}
+  catch(e){notes.push(e.message);retry=!stop(e);}
+  // Request only uncovered PIDs, so successful totals cannot be counted twice.
+  if(retry)for(const pid of new Set(app.scopes.map(s=>s.pid))){
+    const scopes=app.scopes.filter(s=>s.pid===pid&&!covered.has(s.scopeId));
+    if(!scopes.length)continue;
+    try{await pull(scopes,pid);}
+    catch(e){notes.push(pid+": "+e.message);if(stop(e))break;}
+  }
+  const missing=app.scopes.filter(s=>!covered.has(s.scopeId)).map(s=>s.pid);
+  if(missing.length)notes.unshift("Missing: "+missing.join(", "));
+  return {map,count,matched,covered:[...covered],detail:notes.join(" · ")};
 }
 function reportStatus(app,report,status,detail={}){state.statuses.push({appId:app.appId,appName:app.appName,timezone:app.timezone,prt:app.prt,range:app.currentRange,report,status,...detail});}
 async function processApp(app,target,progress){
@@ -570,11 +594,11 @@ async function processApp(app,target,progress){
   if(rawError){
     try{
       progress(app,"Installs aggregate fallback");
-      const out=ingestAggregate(await fetchReport(app,"agg","partners_by_date_report",...app.currentRange),app);
+      const out=await aggregateInstalls(app);
       mergeBuckets(local,out.map);installCoverage=new Set(out.covered);availability.installMode="aggregate";
       availability.installs=app.scopes.every(s=>installCoverage.has(s.scopeId));
       reportStatus(app,"Attributed installs",availability.installs?"fallback":"failed",{rows:out.count,matched:out.matched,mode:"aggregate",
-        message:`${rawError.message}. Aggregate coverage: ${out.covered.length}/${app.scopes.length} PID/PRT rows. Site ID/Campaign install detail is unavailable. Unmatched installs: ${out.unmatched}; ambiguous: ${out.ambiguous}.`});
+        message:`${rawError.message}. Aggregate coverage: ${out.covered.length}/${app.scopes.length} PID/PRT rows. Site ID/Campaign install detail is unavailable. ${out.detail}`});
     }catch(err){reportStatus(app,"Attributed installs","failed",{message:`Raw: ${rawError.message}; Aggregate: ${err.message}`});}
   }
   for(const [type,label,path] of [["blocked","Blocked installs","blocked_installs_report"],["pa","Post-attribution","detection"]]){
@@ -790,7 +814,7 @@ function renderAlerts(){
   if(!issues.length){$("alerts").classList.remove("show");return;}$("alerts").classList.add("show");$("alertHead").textContent=bad.length?"Data completeness warning":"Important notes";$("alertBody").innerHTML=issues.map(x=>`• ${esc(x)}`).join("<br>");
 }
 function renderStatuses(){
-  $("statusPanel").style.display="";const byApp=new Map();for(const s of state.statuses){const k=s.appId+"|"+(s.prt||"unknown PRT")+"|"+(s.timezone||"UTC");if(!byApp.has(k))byApp.set(k,{name:s.appName,prt:s.prt||"unknown PRT",timezone:s.timezone||"UTC",range:s.range,items:[]});byApp.get(k).items.push(s);}$("statusGrid").innerHTML=[...byApp.values()].map(a=>`<div class="status-card"><h3>${esc(a.name)} <span class="sub">· ${esc(a.prt)} · ${esc(a.timezone)}${a.range?` · ${esc(a.range[0])} → ${esc(a.range[1])}`:""}</span></h3>${a.items.map(s=>`<div class="status-line"><span title="${esc(s.message||"")}">${esc(s.report)}${s.mode?` · ${esc(s.mode)}`:""}${s.rows!==undefined?` · ${Number(s.rows).toLocaleString()} rows`:""}${s.matched!==undefined?` · ${Number(s.matched).toLocaleString()} matched`:""}</span><span class="badge ${s.status==="ok"?"ok":s.status==="failed"||s.status==="truncated"?"fail":"warn"}">${esc(s.status)}</span></div>`).join("")}</div>`).join("");
+  $("statusPanel").style.display="";const byApp=new Map();for(const s of state.statuses){const k=s.appId+"|"+(s.prt||"unknown PRT")+"|"+(s.timezone||"UTC");if(!byApp.has(k))byApp.set(k,{name:s.appName,prt:s.prt||"unknown PRT",timezone:s.timezone||"UTC",range:s.range,items:[]});byApp.get(k).items.push(s);}$("statusGrid").innerHTML=[...byApp.values()].map(a=>`<div class="status-card"><h3>${esc(a.name)} <span class="sub">· ${esc(a.prt)} · ${esc(a.timezone)}${a.range?` · ${esc(a.range[0])} → ${esc(a.range[1])}`:""}</span></h3>${a.items.map(s=>`<div class="status-line"><span title="${esc(s.message||"")}">${esc(s.report)}${s.mode?` · ${esc(s.mode)}`:""}${s.rows!==undefined?` · ${Number(s.rows).toLocaleString()} rows`:""}${s.matched!==undefined?` · ${Number(s.matched).toLocaleString()} matched`:""}</span><span class="badge ${s.status==="ok"?"ok":s.status==="failed"||s.status==="truncated"?"fail":"warn"}">${esc(s.status)}</span></div>${s.message&&s.status==="failed"?`<div style="font-size:12px;overflow-wrap:anywhere">${esc(s.message)}</div>`:""}`).join("")}</div>`).join("");
 }
 
 /* ---------- CSV ---------- */
